@@ -630,11 +630,14 @@ export function extractAntigravityErrorComposerKey(screen: string): `composer:${
   const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
   const match = ERROR_COMPOSER_PATTERN.exec(plain);
   if (!match || /esc to cancel/i.test(plain)) return undefined;
-  const rows = plain.slice(0, match.index).trimEnd().split('\n');
+  return quotaBannerKey(plain.slice(0, match.index).trimEnd().split('\n'), match[1]!);
+}
+
+function quotaBannerKey(rows: string[], errorId: string): `composer:${string}` | undefined {
   for (let i = rows.length - 1; i >= Math.max(0, rows.length - 8); i--) {
     const row = rows[i]!;
     if (ANTIGRAVITY_QUOTA_BANNER_RE.test(row)) {
-      return `composer:${match[1]!}`;
+      return `composer:${errorId}`;
     }
     if (/^[ \t]*(?:⚠|Error ID:|>|●)/.test(row)) return undefined;
   }
@@ -687,6 +690,23 @@ function readyComposerRowAbove(plain: string): number | undefined {
   // 跳过该有界状态条后再校验空输入框，避免人工 Esc 打断、/fork 或额度恢复判定失效。
   const aboveStrip = skipAntigravityStatusStripBefore(rows, end);
   return aboveStrip !== undefined ? matchComposerAbove(aboveStrip) : undefined;
+}
+
+// A quota refusal can leave only USER_INPUT in both transcripts. Newer agy
+// keeps its shortcuts footer, and a local /model adds an acknowledgement.
+// This is idle evidence only, never a new quota event for account rotation.
+function readyQuotaKey(plain: string): string | undefined {
+  if (!plain.includes('Error ID:') || /esc to cancel/i.test(plain)) return undefined;
+  const above = readyComposerRowAbove(plain);
+  if (above === undefined || above < 0) return undefined;
+  const rows = plain.split('\n').slice(0, above + 1);
+  if (/^\s*⎿\s+Model set to \S/.test(rows.at(-1)!)) {
+    rows.pop();
+    if (rows.pop()?.trim() !== '> /model') return undefined;
+    while (rows.length && !rows.at(-1)!.trim()) rows.pop();
+  }
+  const id = /^Error ID:\s*([a-zA-Z0-9][a-zA-Z0-9-]*)$/.exec(rows.pop()?.trim() ?? '');
+  return id ? quotaBannerKey(rows, id[1]!) : undefined;
 }
 
 /** 正常输入框及快捷键页脚证明旧额度错误已退出；原生错误输入框没有此页脚。
@@ -814,6 +834,7 @@ function antigravityRecordFingerprint(
 }
 
 interface AntigravityBusyObservation {
+  userInput?: boolean;
   /** Undefined only for an explicit final/cancel/error or no lifecycle record. */
   step?: string;
   /** Explicit final/cancel/error. An empty file is NOT closed evidence. */
@@ -884,7 +905,7 @@ function antigravityReadBusyStep(transcriptPath: string): AntigravityBusyObserva
             return { closed: true, mtimeMs: stats.mtimeMs };
           }
           if (type === 'PLANNER_RESPONSE' || type === 'GENERIC' || type === 'USER_INPUT') {
-            return { step: antigravityRecordFingerprint(rec, type, transcriptPath, stats.ino, lineStart), closed: false, mtimeMs: stats.mtimeMs };
+            return { userInput: type === 'USER_INPUT', step: antigravityRecordFingerprint(rec, type, transcriptPath, stats.ino, lineStart), closed: false, mtimeMs: stats.mtimeMs };
           }
         }
         if (chunkSize >= stats.size || chunkSize >= 1024 * 1024) break;
@@ -904,7 +925,7 @@ function antigravityReadBusyStep(transcriptPath: string): AntigravityBusyObserva
  * Empty/no-lifecycle files never outrank evidence from their sibling. Equal-
  * freshness disagreement with any busy side stays busy and cannot be released
  * by a composer until the two views agree again. */
-function antigravityConversationBusyStep(conversationId: string, brainDir?: string): { step?: string; ambiguous: boolean } {
+function antigravityConversationBusyStep(conversationId: string, brainDir?: string): { step?: string; userInput?: boolean; ambiguous: boolean } {
   const observations = [antigravityTranscriptPath(conversationId, brainDir), antigravityFullTranscriptPath(conversationId, brainDir)]
     .map(path => path ? antigravityReadBusyStep(path) : undefined)
     .filter((observation): observation is AntigravityBusyObservation => observation !== undefined);
@@ -932,7 +953,7 @@ function antigravityConversationBusyStep(conversationId: string, brainDir?: stri
       ambiguous = true;
     }
   }
-  return { step: latest?.step, ambiguous };
+  return { step: latest?.step, userInput: latest?.userInput, ambiguous };
 }
 
 function antigravityBusyStep(transcriptPath: string): string | undefined {
@@ -1148,6 +1169,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // new submit's grace when the viewport is unchanged.
   let preWriteScreenKey: string | null = null;
   let preWriteCancelScreen = false;
+  let quotaTail: { key: string; conversationId: string; step: string } | undefined;
   // The submitted conversation had no transcript yet, so everything agy later
   // writes there is post-submit (see transcriptCreatedAfterSubmit in writeInput).
   let submitTranscriptCreatedAfter = false;
@@ -1249,6 +1271,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       lastConfirmedSubmitAtMs = 0;
       preSubmitTranscriptSize = null;
       preSubmitTranscriptPath = null;
+      quotaTail = undefined;
       preWriteScreenKey = null;
       preWriteCancelScreen = false;
       const effectivePasteVersion = reattach ? reattachCliVersion : cliVersion;
@@ -1914,6 +1937,15 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         const screen = getCurrentScreen?.();
         const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n/g, '\n') : '';
         if (screen && (isAntigravityInterruptedScreen(screen) || ERROR_COMPOSER_PATTERN.test(plain))) return false;
+        if (observation.userInput) {
+          const key = readyQuotaKey(plain);
+          // A repainted refusal must not release a subsequent input, even
+          // after its transcript has grown past the post-submit grace.
+          if (key && key !== (preWriteScreenKey && readyQuotaKey(preWriteScreenKey))) {
+            if (quotaTail?.key !== key) quotaTail = { key, conversationId: effectiveCid, step };
+            if (quotaTail.conversationId === effectiveCid && quotaTail.step === step) return false;
+          }
+        }
         // The composer also accepts type-ahead between live tool calls. Only
         // use it to dismiss work already present before a cold resume.
         if (screen && coldResumeTail?.conversationId === effectiveCid && coldResumeTail.step === step

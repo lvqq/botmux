@@ -241,6 +241,42 @@ describe('Antigravity adapter isSessionBusy screen reconciliation', () => {
     expect(createAntigravityAdapter().isSessionBusy!({ cliSessionId, getCurrentScreen: () => screen })).toBe(false);
   });
 
+  const quotaReady = QUOTA_ERROR_SCREEN + '? for shortcuts     auto · Gemini Neon · high';
+  const switched = quotaReady.replace('────', '> /model\n  ⎿  Model set to Claude Opus 5.5 (High)\n\n────')
+    .replace('Gemini Neon', 'Claude Opus 5.5');
+
+  it('releases a quota-refused input before and after /model, but never a later input', () => {
+    const adapter = createAntigravityAdapter();
+    const input = (step_index: number) => JSON.stringify({ type: 'USER_INPUT', status: 'DONE', step_index }) + '\n';
+    writeFileSync(transcriptPath(), input(0));
+    writeFileSync(transcriptPath('transcript_full.jsonl'), input(0));
+    const busy = (screen: string) => adapter.isSessionBusy!({ cliSessionId, getCurrentScreen: () => screen });
+    expect(busy(quotaReady)).toBe(false);
+    expect(busy(switched)).toBe(false);
+    appendFileSync(transcriptPath(), input(1));
+    appendFileSync(transcriptPath('transcript_full.jsonl'), input(1));
+    expect(busy(switched)).toBe(true);
+    expect(busy(quotaReady.replace('native-error-fixture', 'new-refusal'))).toBe(false);
+  });
+
+  it('recognizes a first probe after the switch, without treating it as a new quota episode', () => {
+    writeFileSync(transcriptPath(), '{"type":"USER_INPUT","status":"DONE"}\n');
+    const screen = switched.replaceAll('\n', '\r\n');
+    expect(createAntigravityAdapter().isSessionBusy!({ cliSessionId, getCurrentScreen: () => screen })).toBe(false);
+    expect(extractAntigravityErrorComposerKey(screen)).toBeUndefined();
+  });
+
+  it('keeps live tool calls, drafts, working footers and unrelated output busy', () => {
+    const busy = (screen: string) => createAntigravityAdapter().isSessionBusy!({ cliSessionId, getCurrentScreen: () => screen });
+    expect(busy(switched)).toBe(true);
+    writeFileSync(transcriptPath(), '{"type":"USER_INPUT","status":"DONE"}\n');
+    expect(busy(switched.replace('>\n', '> draft\n'))).toBe(true);
+    expect(busy(switched.replace('? for shortcuts', 'esc to cancel'))).toBe(true);
+    expect(busy(switched.replace('> /model', '> another question'))).toBe(true);
+    expect(busy(switched.replace('Individual quota reached.', 'Other error.'))).toBe(true);
+    expect(busy(switched.replace('Error ID:', 'Reference:'))).toBe(true);
+  });
+
   it('releases when the live TUI shows an empty composer at the ready footer', () => {
     const adapter = resume();
     expect(adapter.isSessionBusy!({
